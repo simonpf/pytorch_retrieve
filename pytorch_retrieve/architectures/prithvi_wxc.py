@@ -556,7 +556,7 @@ class PrithviWxCModel(RetrievalModel):
 
         obs_only = backbone_kwargs.pop("obs_only", False)
         if obs_only:
-            x["x"][: ] = x["climate"][:, None]
+            x["x"][:] = self.backbone.input_scalers_mu
 
         x_step = x["x"]
         latent_preds = []
