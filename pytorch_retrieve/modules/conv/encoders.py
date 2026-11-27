@@ -4,6 +4,7 @@ pytorch_retrieve.modules.conv.encoders
 
 Generic encoder modules.
 """
+from types import MethodType
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -237,6 +238,140 @@ class Encoder(nn.Module, ParamCount):
             y = stage(down(y), **kwargs)
 
         return y
+
+
+class TemporalEncoder(Encoder):
+    """
+    An encoder for temporospatial information.
+
+    The encoder takes a 5D input (batch x channel x time x height x width),
+    and encodes the input into spatial feature maps with reduced
+    spatial extent but typically higher number of features.
+    """
+
+    def __init__(
+        self,
+        in_times: int,
+        channels: List[int],
+        stage_depths: List[int],
+        in_channels: Optional[int] = None,
+        downsampling_factors: Optional[Union[List[int], int]] = None,
+        block_factory: Optional[Callable[[int, int], nn.Module]] = None,
+        stage_factory: Optional[Callable[[int, int], nn.Module]] = None,
+        downsampler_factory: Callable[[int, int], nn.Module] = None,
+        base_scale: Union[int, np.ndarray] = Scale(1),
+        skip_connections: bool = True,
+    ):
+        """
+        Args:
+            channels: A list specifying the number of features (or channels)
+                in each stage of the encoder.
+            stage_depths: A list containing the number of block in each stage
+                of the encoder.
+            in_channels: The number of channels in the encoder input in case
+                it deviates from the number of channels in the first stage
+                of the encoder.
+            downsampling_factors: A list of downsampling factors specifying
+                the degree of spatial downsampling applied between all stages
+                in the encoder. For a constant downsampling factor
+                between all layers this can be set to a single 'int'. Otherwise
+                a list of length ``len(channels) - 1`` should be provided.
+            block_factory: Factory to create the blocks in each stage.
+            stage_factory: Optional stage factory to create the encoder
+                stages. Defaults to ``SequentialStage``.
+            downsampler_factory: Optional factory to create downsampling
+                layers. If not provided, the block factory must provide
+                downsampling functionality.
+            base_scale: An floating point number representing the scale of the input to
+                the encoder. Will be used to calculate the scales corresponding
+                to each stage of the encoder.
+            skip_connections: If 'True', the encoder will return the outputs
+                from the end of each stage, which can forward to a decoder
+                that expects skip connections.
+        """
+        super().__init__(
+            channels=channels,
+            stage_depths=stage_depths,
+            in_channels=in_channels,
+            downsampling_factors=downsampling_factors,
+            block_factory=block_factory,
+            stage_factory=stage_factory,
+            downsampler_factory=downsampler_factory,
+            base_scale=base_scale,
+            skip_connections=skip_connections,
+        )
+        self.n_times = in_times
+        times_in = in_times
+        times_out = in_times
+        for stage_ind, channels_out in enumerate(self.channels):
+            stage = self.stages[stage_ind]
+            for block in stage:
+                make_temporal(
+                    block,
+                    channels_out,
+                    times_in,
+                    times_out
+                )
+                times_in = times_out
+            times_out = max(times_out // 2, 1)
+
+    def forward_with_skips(
+            self,
+            x: torch.Tensor,
+            **kwargs: Dict[Any, Any]
+    ) -> Dict[Tuple[int], torch.Tensor]:
+        """
+        Legacy implementation of the forward_with_skips function of the
+        SpatialEncoder.
+
+        Args:
+            x: A ``torch.Tensor`` to feed into the encoder.
+            kwargs: Keywords to pass down to stages in encoder.
+
+        Return:
+            A dictionary mapping scale tuples to corresponding feature
+            tensors.
+        """
+        times_out = self.n_times
+        y = x
+        skips = {}
+        for scl, down, stage in zip(self.scales, self.downsamplers, self.stages):
+            y = stage(down(y), **kwargs)
+            skips[scl] = y[::times_out]
+            times_out = max(times_out // 2, 1)
+        return skips
+
+    def forward(
+            self,
+            x: torch.Tensor,
+            **kwargs: Dict[Any, Any]
+    ) -> Union[torch.Tensor, Dict[int, torch.Tensor]]:
+        """
+        Args:
+            x: A ``torch.Tensor`` to feed into the encoder.
+
+        Return:
+            If the encoder has skip connections, the output is a dictionary mapping
+            scales to the corresponding output tensors from each stage in the
+            encoder. If the encoder does not have skip connections, the output is
+            just the output tensor from the last stage of the encoder.
+        """
+        if x.ndim == 5:
+            T = x.shape[2]
+            x = x.permute((0, 2, 1, 3, 4)).flatten(0, 1)
+
+        if self.has_skips:
+            return self.forward_with_skips(x, **kwargs)
+
+        y = x
+        times_out = self.n_times
+
+        for down, stage in zip(self.downsamplers, self.stages):
+            print(y.shape)
+            y = stage(down(y), **kwargs)
+            times_out = max(times_out // 2, 1)
+
+        return y[::times_out]
 
 
 class MultiInputSharedEncoder(Encoder, ParamCount):
@@ -483,6 +618,117 @@ class MultiInputSharedEncoder(Encoder, ParamCount):
 
             prev_scale = scale
 
+        return y
+
+
+class TemporalMultiInputSharedEncoder(MultiInputSharedEncoder):
+    """
+    A MultiInputSharedEncoder with that fuses temporal information.
+    """
+
+    def __init__(
+        self,
+        in_times: int,
+        inputs: Dict[str, Tuple[int]],
+        channels: List[int],
+        stage_depths: List[int],
+        downsampling_factors: List[int] = None,
+        input_channels: Dict[str, int] = None,
+        block_factory: Optional[Callable[[int, int], nn.Module]] = None,
+        aggregator_factory: Optional[Callable[[int], nn.Module]] = None,
+        stage_factory: Optional[Callable[[int, int], nn.Module]] = None,
+        downsampler_factory: Callable[[int, int, int], nn.Module] = None,
+        base_scale: Union[int, Tuple[int]] = 1,
+        skip_connections: bool = True,
+    ):
+        """
+        Args:
+            in_times: The number of temporal features in the input.
+            inputs: A dictionary mapping input names to the
+                 corresponding scale of the encoder.
+            channels: A list specifying the channels in each stage of the
+                 encoder.
+            stage_depths: The depth of each stage in the encoder.
+            downsampling_factors: A list of integers, tuples or Scale objects
+                defining the degree of downsampling applied between consecutive
+                stages.
+            input_channels: An optional dictionary mapping input names to
+                the corresponding number of input channels.
+            block_factory: Factory to create the blocks in each stage.
+            aggregator_factory: Factory object to use to create the aggregation
+                blocks.
+            stage_factory: Optional stage factory to create the encoder
+                stages. Defaults to ``SequentialStageFactory``.
+            downsampler_factory: Optional factory to create downsampling
+                layers. If not provided, the block factory must provide
+                downsampling functionality.
+            base_scale: The scale of the input with the highest resolution.
+            skip_connections: If 'True', the encoder will return the outputs
+                from the end of each stage, to forward to a decoder that
+                expects skip connections.
+        """
+        super().__init__(
+            inputs=inputs,
+            channels=channels,
+            stage_depths=stage_depths,
+            downsampling_factors=downsampling_factors,
+            input_channels=input_channels,
+            block_factory=block_factory,
+            aggregator_factory=aggregator_factory,
+            stage_factory=stage_factory,
+            downsampler_factory=downsampler_factory,
+            base_scale=base_scale,
+            skip_connections=skip_connections
+        )
+        self.n_times = in_times
+        times_in = in_times
+        times_out = in_times
+        for stage_ind, channels_out in enumerate(self.channels):
+            stage = self.stages[stage_ind]
+            if isinstance(stage, nn.Sequential):
+                for block in stage:
+                    make_temporal(
+                        block,
+                        channels_out,
+                        times_in,
+                        times_out
+                    )
+            else:
+                make_temporal(
+                    stage,
+                    channels_out,
+                    times_in,
+                    times_out
+                )
+        self.n_times_out = times_in
+
+
+    def forward(self, x: torch.Tensor) -> Union[torch.Tensor, List[torch.Tensor]]:
+        """
+        Args:
+            x: A dictionary mapping input names to corresponding input
+                tensors.
+
+        Return:
+            If the encoder has skip connections, the output is a dictionary mapping
+            scales to the corresponding output tensors from each stage in the
+            encoder. If the encoder does not have skip connections, the output is
+            just the output tensor from the last stage of the encoder.
+
+        """
+        for name, tnsr in x.items():
+            if tnsr.ndim == 5:
+                T = tnsr.shape[2]
+                tnsr = tnsr.permute((0, 2, 1, 3, 4)).flatten(0, 1)
+                x[name] = tnsr
+
+        y = super().forward(x)
+        if isinstance(y, dict):
+            times_out = self.n_times
+            for name, tnsr in y.items():
+                y[name] = tnsr[::times_out]
+        else:
+            y = y[::self.n_times_out]
         return y
 
 
@@ -811,3 +1057,67 @@ class CascadingEncoder(nn.Module):
             results.update(y)
 
         return {self.scales[ind]: tensor for ind, tensor in results.items()}
+
+
+def temporal_forward(self, *args, **kwargs):
+    """
+    Wraps around original forward function to apply temporal fusion module.
+    """
+
+    x = self._tf_old_forward(*args, **kwargs)
+    BT, C, H, W = x.shape
+    in_times = self._tf_in_times
+    out_times = self._tf_out_times
+    x = x.reshape(BT // in_times, in_times, C, H, W)
+    shortcut = x
+
+    # Order: B, T, H, W, C
+    x = x.permute((0, 1, 3, 4, 2))
+    x = self._tf_channel_expansion(x)
+
+    # Order: B, C, H, W, T
+    x = x.permute((0, 4, 2, 3, 1))
+    x = self._tf_time_mlp(x)
+
+    # Order: B, T, H, W, C
+    x = x.permute((0, 4, 2, 3, 1))
+    x = self._tf_channel_mlp(x)
+
+    # Order: B, T, C, H, W
+    x = x.permute((0, 1, 4, 2, 3))
+
+    x = shortcut[:, :out_times] + self._tf_factor * x
+    return x.flatten(0, 1)
+
+
+def make_temporal(
+        module,
+        chans_in,
+        times_in,
+        times_out,
+        channel_expansion: int = 1,
+        time_expansion: int = 2
+):
+        hidden_channels = channel_expansion * chans_in
+        module._tf_in_times = times_in
+        hidden_times = times_out * time_expansion
+        module._tf_out_times = times_out
+        module._tf_factor = nn.Parameter(torch.tensor(0.0))
+
+        module._tf_channel_expansion = nn.Linear(chans_in, hidden_channels)
+        module._tf_time_mlp = nn.Sequential(
+            nn.Linear(times_in, hidden_times),
+            nn.LayerNorm(hidden_times),
+            nn.GELU(),
+            nn.Linear(hidden_times, times_out),
+        )
+        module._tf_channel_mlp = nn.Sequential(
+            nn.Linear(hidden_channels, hidden_channels),
+            nn.LayerNorm(hidden_channels),
+            nn.GELU(),
+            nn.Linear(hidden_channels, chans_in),
+        )
+        module._tf_old_forward = module.forward
+        module.forward = MethodType(temporal_forward, module)
+
+

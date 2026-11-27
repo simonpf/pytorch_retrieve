@@ -86,8 +86,6 @@ def test_decoder_multiple_block_factories():
 
 
 
-
-
 SINGLE_INPUT_NO_STEM_CFG = """
 [architecture]
 name = "EncoderDecoder"
@@ -291,6 +289,42 @@ def test_encoder_config_multi_input(multi_input_cfg):
         "x_1": torch.rand(1, 16, 128, 128),
         "x_2": torch.rand(1, 32, 128, 128),
         "x_3": torch.rand(1, 32, 32, 32),
+    }
+
+    y = encdec(x)
+
+    assert y["precip"].shape == (1, 1, 128, 128)
+    assert isinstance(y["precip"], torch.Tensor)
+
+
+def test_temporal_encoder_config_multi_input(multi_input_cfg):
+
+    arch_config = multi_input_cfg["architecture"]
+    arch_config["encoder"]["time_steps"] = 4
+    input_config = multi_input_cfg["input"]
+    output_config = multi_input_cfg["output"]
+
+    input_cfgs = {
+        name: InputConfig.parse(name, cfg) for name, cfg in input_config.items()
+    }
+    output_cfgs = {
+        name: OutputConfig.parse(name, cfg) for name, cfg in output_config.items()
+    }
+
+    config = EncoderDecoderConfig.parse(input_cfgs, output_cfgs, arch_config)
+
+    assert config.encoder_config.channels == [64, 128, 256, 512]
+    assert config.decoder_config.channels == [512, 256, 128, 64]
+    assert isinstance(config.stem_configs, dict)
+    assert isinstance(config.head_configs, dict)
+
+    encdec = EncoderDecoder.from_config_dict(multi_input_cfg)
+    assert encdec.stems["x_1"][-1].n_params > 0
+
+    x = {
+        "x_1": torch.rand(1, 16, 4, 128, 128),
+        "x_2": torch.rand(1, 32, 4, 128, 128),
+        "x_3": torch.rand(1, 32, 4, 32, 32),
     }
 
     y = encdec(x)

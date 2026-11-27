@@ -30,6 +30,7 @@ from pytorch_retrieve.modules.conv.encoders import (
     Encoder,
     MultiInputSharedEncoder,
     MultiInputParallelEncoder,
+    TemporalMultiInputSharedEncoder
 )
 from pytorch_retrieve.modules.conv.utils import Scale
 from pytorch_retrieve.modules.conv.decoders import Decoder
@@ -402,6 +403,7 @@ class EncoderConfig:
     aggregation_factory: str = "Linear"
     shared: bool = True
     multi_scale: bool = True
+    time_steps: int = 0
 
     @classmethod
     def parse(
@@ -468,6 +470,9 @@ class EncoderConfig:
         multi_scale = get_config_attr(
             "multi_scale", bool, config_dict, "architecture.encoder", True
         )
+        time_steps = get_config_attr(
+            "time_steps", int, config_dict, "architecture.encoder", 0
+        )
 
         return EncoderConfig(
             kind=kind,
@@ -483,6 +488,7 @@ class EncoderConfig:
             aggregation_factory=aggregation_factory,
             shared=shared,
             multi_scale=multi_scale,
+            time_steps=time_steps
         )
 
     @property
@@ -546,9 +552,23 @@ class EncoderConfig:
         aggregation_factory = get_aggregation_factory(self.aggregation_factory)
 
         if self.shared:
-            encoder_class = MultiInputSharedEncoder
+            if 1 < self.time_steps:
+                return TemporalMultiInputSharedEncoder(
+                    self.time_steps,
+                    self.inputs,
+                    self.channels,
+                    self.stage_depths,
+                    base_scale=self.base_scale,
+                    input_channels=self.input_channels,
+                    downsampling_factors=self.downsampling_factors,
+                    block_factory=block_factory,
+                    aggregator_factory=aggregation_factory,
+                )
+            else:
+                encoder_class = MultiInputSharedEncoder
         else:
             encoder_class = MultiInputParallelEncoder
+
         return encoder_class(
             self.inputs,
             self.channels,
@@ -1040,6 +1060,10 @@ class EncoderDecoder(RetrievalModel):
                 if not name in self.stems:
                     continue
 
+                if isinstance(tensor, torch.Tensor) and tensor.ndim == 5:
+                    T = tensor.shape[2]
+                    tensor = tensor.permute((0, 2, 1, 3, 4)).flatten(0, 1)
+
                 if isinstance(tensor, list):
                     is_sequence = True
                     tensor = torch.stack(tensor, -3)
@@ -1052,7 +1076,14 @@ class EncoderDecoder(RetrievalModel):
         if len(self.heads) == 0:
             return decs
 
-        output = {name: head(decs) for name, head in self.heads.items()}
+        output = {}
+        for name, head in self.heads.items():
+            res =  head(decs)
+            if isinstance(res, dict):
+                for key, tensor in res.items():
+                    output[name + "_" + key] = tensor
+            else:
+                output[name] = res
 
         # Convert 5D tensors back to lists of outputs.
         for name, tensor in output.items():
