@@ -683,8 +683,13 @@ class TemporalMultiInputSharedEncoder(MultiInputSharedEncoder):
         self.n_times = in_times
         times_in = in_times
         times_out = in_times
+        max_input_scale = max(list(inputs.values()))
         for stage_ind, channels_out in enumerate(self.channels):
+
             stage = self.stages[stage_ind]
+            if max_input_scale < max(self.scales[stage_ind]):
+                times_out = max(times_in // 2, 1)
+
             if isinstance(stage, nn.Sequential):
                 for block in stage:
                     make_temporal(
@@ -693,6 +698,7 @@ class TemporalMultiInputSharedEncoder(MultiInputSharedEncoder):
                         times_in,
                         times_out
                     )
+                    times_in = times_out
             else:
                 make_temporal(
                     stage,
@@ -700,6 +706,7 @@ class TemporalMultiInputSharedEncoder(MultiInputSharedEncoder):
                     times_in,
                     times_out
                 )
+                times_in = times_out
         self.n_times_out = times_in
 
 
@@ -1067,57 +1074,64 @@ def temporal_forward(self, *args, **kwargs):
     x = self._tf_old_forward(*args, **kwargs)
     BT, C, H, W = x.shape
     in_times = self._tf_in_times
+    B = BT // in_times
     out_times = self._tf_out_times
+    hidden_chans = self._tf_hidden_chans
     x = x.reshape(BT // in_times, in_times, C, H, W)
     shortcut = x
 
-    # Order: B, T, H, W, C
-    x = x.permute((0, 1, 3, 4, 2))
+    # Order: B, H, W, T, C
+    x = x.permute((0, 3, 4, 1, 2))
     x = self._tf_channel_expansion(x)
 
     # Order: B, C, H, W, T
-    x = x.permute((0, 4, 2, 3, 1))
-    x = self._tf_time_mlp(x)
-
-    # Order: B, T, H, W, C
-    x = x.permute((0, 4, 2, 3, 1))
-    x = self._tf_channel_mlp(x)
+    x = x.reshape((B, H, W, in_times * hidden_chans))
+    x = self._tf_time_mlp(x).reshape(B, H, W, out_times, C)
 
     # Order: B, T, C, H, W
-    x = x.permute((0, 1, 4, 2, 3))
+    x = x.permute((0, 3, 4, 1, 2))
 
     x = shortcut[:, :out_times] + self._tf_factor * x
     return x.flatten(0, 1)
 
 
 def make_temporal(
-        module,
-        chans_in,
-        times_in,
-        times_out,
-        channel_expansion: int = 1,
-        time_expansion: int = 2
-):
-        hidden_channels = channel_expansion * chans_in
-        module._tf_in_times = times_in
-        hidden_times = times_out * time_expansion
-        module._tf_out_times = times_out
-        module._tf_factor = nn.Parameter(torch.tensor(0.0))
+        module: nn.Module,
+        chans_in: int,
+        times_in: int,
+        times_out: int,
+        channel_compression: int = 1,
+        time_expansion: int = 1
+) -> None:
+    """
+    Creates a temporal fusion block fom a convolution block.
 
+    Args:
+        module: The convolution module after which to apply the temporal fusion.
+        chans_in: The number channel coming into the temporal fusion module,
+            i.e., the outcoming channels of the convolution module.
+        times_in: The incoming number of timesteps.
+        times_out: The outcoming number of timestpes.
+        channel_compression: Compression to apply to the channels prior to temporal fusion.
+        time_expansion: Temporal expansion to apply in the first fusion layer.
+    """
+    hidden_channels = chans_in // channel_compression
+    module._tf_hidden_chans = hidden_channels
+    module._tf_in_times = times_in
+    hidden_times = times_out * time_expansion
+    module._tf_out_times = times_out
+    module._tf_factor = nn.Parameter(torch.tensor(0.0))
+
+    if chans_in != hidden_channels:
         module._tf_channel_expansion = nn.Linear(chans_in, hidden_channels)
-        module._tf_time_mlp = nn.Sequential(
-            nn.Linear(times_in, hidden_times),
-            nn.LayerNorm(hidden_times),
-            nn.GELU(),
-            nn.Linear(hidden_times, times_out),
-        )
-        module._tf_channel_mlp = nn.Sequential(
-            nn.Linear(hidden_channels, hidden_channels),
-            nn.LayerNorm(hidden_channels),
-            nn.GELU(),
-            nn.Linear(hidden_channels, chans_in),
-        )
-        module._tf_old_forward = module.forward
-        module.forward = MethodType(temporal_forward, module)
+    else:
+        module._tf_channel_expansion = nn.Identity()
 
-
+    module._tf_time_mlp = nn.Sequential(
+        nn.Linear(hidden_channels * times_in, hidden_channels * hidden_times),
+        nn.LayerNorm(hidden_channels * hidden_times),
+        nn.GELU(),
+        nn.Linear(hidden_times * hidden_channels, times_out * chans_in),
+    )
+    module._tf_old_forward = module.forward
+    module.forward = MethodType(temporal_forward, module)
