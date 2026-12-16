@@ -174,35 +174,43 @@ class BackboneConfig:
                     )
         scaling_factors = Path(self.scaling_factors)
 
-        VERTICAL_VARS = ["CLOUD", "H", "OMEGA", "PL", "QI", "QL", "QV", "T", "U", "V"]
-        STATIC_SURFACE_VARS = ["FRACI", "FRLAND", "FROCEAN", "PHIS"]
-        SURFACE_VARS = [
-            "EFLUX", "GWETROOT", "HFLUX", "LAI", "LWGAB", "LWGEM", "LWTUP", "PS", "QV2M", "SLP",
-            "SWGNT", "SWTNT", "T2M", "TQI", "TQL", "TQV", "TS", "U10M", "V10M", "Z0M"
-        ]
-        LEVELS = [
-            34.0, 39.0, 41.0, 43.0, 44.0, 45.0, 48.0, 51.0, 53.0, 56.0, 63.0, 68.0, 71.0, 72.0
-        ]
+        if scaling_factors.is_dir():
+            VERTICAL_VARS = ["CLOUD", "H", "OMEGA", "PL", "QI", "QL", "QV", "T", "U", "V"]
+            STATIC_SURFACE_VARS = ["FRACI", "FRLAND", "FROCEAN", "PHIS"]
+            SURFACE_VARS = [
+                "EFLUX", "GWETROOT", "HFLUX", "LAI", "LWGAB", "LWGEM", "LWTUP", "PS", "QV2M", "SLP",
+                "SWGNT", "SWTNT", "T2M", "TQI", "TQL", "TQV", "TS", "U10M", "V10M", "Z0M"
+            ]
+            LEVELS = [
+                34.0, 39.0, 41.0, 43.0, 44.0, 45.0, 48.0, 51.0, 53.0, 56.0, 63.0, 68.0, 71.0, 72.0
+            ]
 
-        in_mu, in_sig = input_scalers(
-            SURFACE_VARS,
-            VERTICAL_VARS,
-            LEVELS,
-            str(scaling_factors / "musigma_surface.nc"),
-            str(scaling_factors / "musigma_vertical.nc"),
-        )
-        output_sig = output_scalers(
-            SURFACE_VARS,
-            VERTICAL_VARS,
-            LEVELS,
-            str(scaling_factors / "anomaly_variance_surface.nc"),
-            str(scaling_factors / "anomaly_variance_vertical.nc"),
-        )
+            in_mu, in_sig = input_scalers(
+                SURFACE_VARS,
+                VERTICAL_VARS,
+                LEVELS,
+                str(scaling_factors / "musigma_surface.nc"),
+                str(scaling_factors / "musigma_vertical.nc"),
+            )
+            output_sig = output_scalers(
+                SURFACE_VARS,
+                VERTICAL_VARS,
+                LEVELS,
+                str(scaling_factors / "anomaly_variance_surface.nc"),
+                str(scaling_factors / "anomaly_variance_vertical.nc"),
+            )
 
-        static_mu, static_sig = static_input_scalers(
-            str(scaling_factors / "musigma_surface.nc"),
-            STATIC_SURFACE_VARS,
-        )
+            static_mu, static_sig = static_input_scalers(
+                str(scaling_factors / "musigma_surface.nc"),
+                STATIC_SURFACE_VARS,
+            )
+        else:
+            with xr.open_dataset(scaling_factors) as data:
+                in_mu = data.input_mean.data
+                in_sigma = data.input_std_dev.data
+                out_sigma = data.output_std_dev.data
+                static_mu = data.static_input_mean.data
+                static_sigma = data.static_input_std_dev.data
 
         kwargs = {
             "in_channels": self.in_channels,
@@ -244,7 +252,6 @@ class BackboneConfig:
         kwargs["masking_mode"] = "local"
         kwargs["mask_ratio_inputs"] = 0.0
         kwargs["mask_ratio_targets"] = self.mask_ratio_targets
-
 
         if self.variant == "obs":
             model = PrithviWxCObs(**kwargs)
