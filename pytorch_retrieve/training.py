@@ -478,7 +478,7 @@ class TrainingConfigBase:
         if scheduler == "Warmup":
             total_iters = self.scheduler_args.get("n_iterations", self.n_epochs - 1)
             scheduler = WarmupLR(
-                optimizer, start_factor=1e-2, end_factor=1.0, total_iters=total_iters * steps_per_batch
+                optimizer, start_factor=1e-4, end_factor=1.0, total_iters=total_iters * steps_per_epoch
             )
             scheduler.stepwise = True
             return optimizer, scheduler
@@ -520,10 +520,14 @@ class TrainingConfigBase:
         last_checkpoint_cb = callbacks.ModelCheckpoint(
             dirpath=checkpoint_dir,
             filename=module.name,
-            save_top_k=0,
-            save_last=True,
-            )
-        last_checkpoint_cb.CHECKPOINT_NAME_LAST = module.name
+            monitor=None,
+            save_top_k=1,
+            save_last=False,
+            every_n_epochs=1,
+            save_on_train_epoch_end=True,
+            enable_version_counter=False,
+            verbose=True,
+        )
         cbs = [last_checkpoint_cb]
 
         if training_config.has_validation_dataset:
@@ -536,6 +540,7 @@ class TrainingConfigBase:
                 save_weights_only=True,
                 auto_insert_metric_name=False,
             )
+            best_checkpoint_cb.CHECKPOINT_NAME_LAST = module.name
             cbs.append(best_checkpoint_cb)
 
         if self.minimum_lr is not None:
