@@ -206,11 +206,11 @@ class BackboneConfig:
             )
         else:
             with xr.open_dataset(scaling_factors) as data:
-                in_mu = data.input_mean.data
-                in_sigma = data.input_std_dev.data
-                out_sigma = data.output_std_dev.data
-                static_mu = data.static_input_mean.data
-                static_sigma = data.static_input_std_dev.data
+                in_mu = torch.tensor(data.input_mean.data)
+                in_sig = torch.tensor(data.input_sigma.data)
+                output_sig = torch.tensor(data.input_sigma.data) ** 2
+                static_mu = torch.tensor(data.static_input_mean.data)
+                static_sig = torch.tensor(data.static_input_sigma.data)
 
         kwargs = {
             "in_channels": self.in_channels,
@@ -491,7 +491,7 @@ class PrithviWxCModel(RetrievalModel):
             self.apply_lora()
 
         self.heads = nn.ModuleDict(
-            {name: cfg.compile() for name, cfg in arch_config.head_configs.items()}
+            {name: cfg.compile() for name, cfg in arch_config.head_configs.items() if name != "y"}
         )
 
     def apply_lora(self) -> None:
@@ -593,7 +593,6 @@ class PrithviWxCModel(RetrievalModel):
                 raise ValueError(
                     "Temporal residual isn't supported yet."
                 )
-                y_out = self.backbone.output_scalers * y + x_hat
             elif self.backbone.residual == "climate":
                 y_out = self.backbone.output_scalers * y.float() + x["climate"][:, step]
             else:
